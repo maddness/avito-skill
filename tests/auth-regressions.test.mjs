@@ -5,9 +5,11 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
 import {authLogin} from '../scripts/lib/auth.mjs';
 import {writeJson} from '../scripts/lib/storage.mjs';
-import {AuthBrowser} from '../scripts/lib/auth-browser.mjs';
+import {AuthBrowser,isAvitoLinkContext} from '../scripts/lib/auth-browser.mjs';
 import {authAction} from '../scripts/lib/auth-observer.mjs';
 import {AvitoError} from '../scripts/lib/errors.mjs';
 
@@ -151,6 +153,23 @@ test('a detached selected target fails promptly while the browser connection rem
     ['BROWSER_DISCONNECTED', 'BROWSER_PAGE_CLOSED'].includes(error.code));
 });
 
+test('disconnect closes only the Chrome instance launched by the login helper', async () => {
+  for (const [owned, expectedCall] of [
+    [true, ['Browser.close']],
+    [false, ['Target.detachFromTarget', {sessionId: 'selected-session'}]],
+  ]) {
+    const calls = [];
+    const cdp = {
+      listeners: new Set(),
+      send: async (...call) => { calls.push(call); },
+      close: () => { calls.push(['close connection']); },
+    };
+    await new AuthBrowser(cdp, 'selected-session', 'selected-target', owned).disconnect();
+    assert.deepEqual(calls, [expectedCall, ['close connection']]);
+    assert.equal(cdp.listeners.size, 0);
+  }
+});
+
 for (const origin of ['https://www.avito.ru', 'https://elsewhere.invalid']) {
   test(`an old video observation cannot click a non-auth Continue button at ${origin}`, () => {
     let clicked = false;
@@ -190,3 +209,57 @@ for (const kind of ['video-next', 'open-login']) {
     assert.equal(clicked, false);
   });
 }
+
+test('only default contexts with an official HTTPS origin pass the link origin policy', () => {
+  const context = (origin, isDefault = true) => ({origin, auxData: {isDefault}});
+  for (const origin of ['https://avito.ru', 'https://www.avito.ru', 'https://id.avito.ru']) {
+    assert.equal(isAvitoLinkContext(context(origin)), true);
+  }
+  for (const origin of ['https://example.invalid', 'http://www.avito.ru', 'https://www.avito.ru:8443', 'null', '']) {
+    assert.equal(isAvitoLinkContext(context(origin)), false);
+  }
+  assert.equal(isAvitoLinkContext(undefined), false);
+  assert.equal(isAvitoLinkContext(context('https://www.avito.ru', false)), false);
+});
+
+test('the browser accepts a verification link from the current official context', () => {
+  const cdp = {listeners: new Set()};
+  const browser = new AuthBrowser(cdp, 'selected-session', 'selected-target', true);
+  const emit = (method, params) => {
+    for (const listener of cdp.listeners) listener({method, params, sessionId: 'selected-session'});
+  };
+  emit('Runtime.executionContextCreated', {
+    context: {id: 17, origin: 'https://id.avito.ru', auxData: {isDefault: true}},
+  });
+  const url = 'https://id.avito.ru/verification/example';
+  emit('Runtime.bindingCalled', {
+    name: '__avitoAuthLink', executionContextId: 17, payload: JSON.stringify({url}),
+  });
+  assert.equal(browser.lastCopy, url);
+  emit('Runtime.executionContextDestroyed', {executionContextId: 17});
+  assert.equal(browser.contexts.has(17), false);
+});
+
+test('CLI gives same-profile recovery instructions if Chrome does not start', {
+  skip: process.platform === 'win32' && 'uses a POSIX stub executable',
+}, async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'avito-chrome-start-'));
+  try {
+    const chrome = path.join(dir, 'chrome-stub');
+    await fs.writeFile(chrome, '#!/bin/sh\nexit 1\n', {mode: 0o700});
+    const profile = path.join(dir, 'browser-profile');
+    await fs.mkdir(profile, {mode: 0o700});
+    const marker = path.join(profile, 'fixture');
+    await fs.writeFile(marker, 'keep');
+    const cli = fileURLToPath(new URL('../scripts/avito.mjs', import.meta.url));
+    const result = spawnSync(process.execPath, [
+      cli, 'auth', 'login', '--browser-path', chrome, '--state-dir', dir,
+    ], {env: {...process.env, DISPLAY: ':fixture'}, encoding: 'utf8', timeout: 5000});
+    assert.ifError(result.error);
+    assert.equal(result.status, 1, result.stdout + result.stderr);
+    const error = JSON.parse(result.stdout);
+    assert.equal(error.code, 'CHROME_START_FAILED');
+    assert.match(error.details.remediation, /закройте его и повторите вход с тем же каталогом состояния/);
+    assert.equal(await fs.readFile(marker, 'utf8'), 'keep');
+  } finally { await fs.rm(dir, {recursive: true, force: true}); }
+});

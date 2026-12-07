@@ -33,6 +33,7 @@ export function authAction(kind,expectedStep){
  matches[0].click();return {clicked:true};
 }
 export function installLinkCapture(){
+ if(location.protocol!=='https:'||!(location.hostname==='avito.ru'||location.hostname.endsWith('.avito.ru')))return;
  if(window.__avitoLinkCaptureInstalled)return;window.__avitoLinkCaptureInstalled=true;let actionUntil=0;
  document.addEventListener('click',e=>{const b=e.target.closest?.('button,a,[role="button"]');if(b&&/^(?:Скопировать|Копировать) ссылку$/i.test((b.innerText||b.textContent||'').trim()))actionUntil=Date.now()+2500;},true);
  const original=navigator.clipboard?.writeText?.bind(navigator.clipboard);if(!original)return;

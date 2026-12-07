@@ -11,5 +11,42 @@ test('profile API success while captcha remains visible does not save',async()=>
 test('HTTP verification failure preserves prior credential bytes',async()=>{const d=await dir();try{await writeJson(path.join(d,'session.json'),state());const before=await fs.readFile(path.join(d,'session.json'));const h=harness([{stage:'credentials'},{stage:'page',authenticated:true}],{httpStatus:403,cancelAt:12});await assert.rejects(authLogin(d,{'force-login':'true','timeout-seconds':'60'},h.deps));assert.deepEqual(await fs.readFile(path.join(d,'session.json')),before);assert(h.events.some(e=>e.stage==='challenge'));}finally{await fs.rm(d,{recursive:true,force:true});}});
 test('wrong profile import cannot replace working bundle',async()=>{const d=await dir();try{await writeJson(path.join(d,'session.json'),state());const before=await fs.readFile(path.join(d,'session.json'));await assert.rejects(saveVerifiedSession({profile_id:'10',cookies:state().cookies},d,{fetchImpl:async()=>response('10')}),{code:'STATE_BOUND_TO_ANOTHER_PROFILE'});assert.deepEqual(await fs.readFile(path.join(d,'session.json')),before);}finally{await fs.rm(d,{recursive:true,force:true});}});
 test('only exact loopback CDP and HTTPS Avito verification links are accepted',()=>{assert.equal(loopbackURL('http://127.0.0.1:9000').port,'9000');for(const u of ['http://evil.invalid:9','http://127.0.0.1.evil.invalid:9','http://me:secret@127.0.0.1:9'])assert.throws(()=>loopbackURL(u));for(const u of ['javascript:alert(1)','https://avito.ru.evil.invalid/x','https://www.avito.ru/','https://u:p@www.avito.ru/x'])assert.equal(validateVerificationURL(u),null);assert.equal(validateVerificationURL('https://www.avito.ru/verification/abc?token=xyz'),'https://www.avito.ru/verification/abc?token=xyz');});
-test('private UI rejects cross-origin writes and never embeds live URL in HTML',async()=>{let writes=0;const ui=await createAuthUI({getState:()=>({stage:'video',verification_url:'https://www.avito.ru/verify/fixture-secret'}),onAction:async()=>{writes++;}});try{const html=await(await fetch(ui.url)).text();assert(!html.includes('fixture-secret'));const token=html.match(/const csrf="([a-f0-9]+)"/)[1];let r=await fetch(ui.url+'api/action',{method:'POST',headers:{'content-type':'application/json',origin:'https://evil.invalid','x-auth-csrf':token},body:'{"action":"cancel"}'});assert.equal(r.status,403);r=await fetch(ui.url+'api/action',{method:'POST',headers:{'content-type':'application/json',origin:new URL(ui.url).origin,'x-auth-csrf':token},body:'{"action":"cancel"}'});assert.equal(r.status,200);assert.equal(writes,1);assert.equal((await fetch(ui.url+'api/state')).headers.get('cache-control'),'no-store');}finally{await ui.close();}});
+test('private UI requires the per-run link for state and actions', async () => {
+  let writes = 0;
+  const verificationURL = 'https://www.avito.ru/verify/fixture-secret';
+  const ui = await createAuthUI({
+    getState: () => ({stage: 'video', verification_url: verificationURL}),
+    onAction: async () => { writes++; },
+  });
+  const url = new URL(ui.url);
+  const token = url.hash.slice(1);
+  try {
+    assert.match(token, /^[a-f0-9]{64}$/);
+    const html = await (await fetch(url.origin)).text();
+    assert(!html.includes(verificationURL));
+    assert(!html.includes(token));
+
+    const stateURL = new URL('/api/state', url);
+    for (const headers of [{}, {'x-avito-auth': 'invalid'}]) {
+      const response = await fetch(stateURL, {headers});
+      assert.equal(response.status, 403);
+      assert(!(await response.text()).includes(verificationURL));
+    }
+    const state = await fetch(stateURL, {headers: {'x-avito-auth': token}});
+    assert.equal(state.headers.get('cache-control'), 'no-store');
+    assert.equal((await state.json()).verification_url, verificationURL);
+
+    const act = headers => fetch(new URL('/api/action', url), {
+      method: 'POST',
+      headers: {'content-type': 'application/json', ...headers},
+      body: '{"action":"cancel"}',
+    });
+    assert.equal((await act({origin: url.origin})).status, 403);
+    assert.equal((await act({origin: 'https://evil.invalid', 'x-avito-auth': token})).status, 403);
+    assert.equal((await act({origin: url.origin, 'x-avito-auth': token})).status, 200);
+    assert.equal(writes, 1);
+  } finally {
+    await ui.close();
+  }
+});
 test('session file environment is a path, not a credential literal',()=>{const old=process.env.AVITO_SESSION_FILE;try{process.env.AVITO_SESSION_FILE='relative.json';assert.throws(()=>sessionFile('/tmp'),/SESSION_PATH_ABSOLUTE_REQUIRED/);process.env.AVITO_SESSION_FILE='/tmp/private-session.json';assert.equal(sessionFile('/other'),'/tmp/private-session.json');}finally{if(old===undefined)delete process.env.AVITO_SESSION_FILE;else process.env.AVITO_SESSION_FILE=old;}});
